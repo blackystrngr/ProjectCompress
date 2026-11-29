@@ -79,6 +79,12 @@
                     <input type="checkbox" id="renderJs">
                     Render JavaScript (Playwright) — caps workers at 4
                 </label>
+
+                <label style="display:flex; align-items:center; gap:0.4rem; font-size:0.78rem;
+                              color:#eef2ff; cursor:pointer; grid-column: span 2;">
+                    <input type="checkbox" id="includePrivate">
+                    Include private/reserved IPv4 (10.x, 192.168.x …)
+                </label>
             </div>
         </details>
     </form>
@@ -132,8 +138,19 @@
             <i class="fas fa-copy"></i> Copy IPs
         </button>
         <button id="downloadBtn" style="display:none">
-            <i class="fas fa-download"></i> Download Result
+            <i class="fas fa-download"></i> Download Domains
         </button>
+        <button id="downloadIpsBtn" style="display:none">
+            <i class="fas fa-download"></i> Download IPs
+        </button>
+    </div>
+
+    <div style="margin-top:1rem;">
+        <h3 style="font-size:0.85rem; margin-bottom:0.4rem;">
+            <i class="fas fa-satellite-dish"></i> Live Activity
+        </h3>
+        <div id="nowCrawling" class="crawler-now"></div>
+        <div id="activityLog" class="crawler-log"></div>
     </div>
 
     <div style="display:grid; grid-template-columns:1fr 1fr; gap:1rem; margin-top:1rem;">
@@ -145,7 +162,7 @@
         </div>
         <div>
             <h3 style="font-size:0.85rem; margin-bottom:0.4rem;">
-                <i class="fas fa-network-wired"></i> Live IPs
+                <i class="fas fa-network-wired"></i> Live IPs (IPv4)
             </h3>
             <div id="ipList" class="crawler-list"></div>
         </div>
@@ -203,6 +220,46 @@
     border-bottom: 1px solid rgba(255,255,255,0.03);
 }
 .crawler-list-line:last-child { border-bottom: none; }
+.crawler-now {
+    background: rgba(10,14,24,0.6);
+    border: 1px solid rgba(80,100,140,0.2);
+    border-radius: 0.6rem 0.6rem 0 0;
+    padding: 0.5rem 0.6rem;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.76rem;
+    max-height: 150px;
+    overflow-y: auto;
+}
+.now-line { display:flex; gap:0.5rem; align-items:center; padding:0.08rem 0; }
+.now-line i { color:#7cc3ff; font-size:0.7rem; }
+.now-line.idle { color:#4b5563; }
+.now-url { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#eef2ff; }
+.now-meta { color:#8a9bc0; white-space:nowrap; }
+.crawler-log {
+    background: rgba(6,9,16,0.8);
+    border: 1px solid rgba(80,100,140,0.2);
+    border-top: none;
+    border-radius: 0 0 0.6rem 0.6rem;
+    padding: 0.5rem 0.6rem;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.72rem;
+    height: 260px;
+    overflow-y: auto;
+}
+.log-line { display:flex; gap:0.45rem; white-space:nowrap; padding:0.04rem 0; }
+.log-time { color:#4b5563; }
+.log-st { min-width:2.4em; font-weight:700; }
+.log-size { min-width:5.5em; text-align:right; color:#8a9bc0; }
+.log-depth { min-width:2em; color:#6b7aa0; }
+.log-url { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; color:#cfd8f0; }
+.log-meta, .log-note { color:#6b7aa0; }
+.log-note { color:#e0a96d; }
+.st-2 { color:#5fd38d; }
+.st-3 { color:#5f8fe0; }
+.st-4 { color:#e0a96d; }
+.st-5 { color:#ff8a8a; }
+.st-err { color:#ff8a8a; }
+.st-skip { color:#8a9bc0; }
 </style>
 
 <script>
@@ -214,30 +271,31 @@ document.addEventListener('DOMContentLoaded', function () {
     const copyDomainsBtn = document.getElementById('copyDomainsBtn');
     const copyIpsBtn = document.getElementById('copyIpsBtn');
     const downloadBtn = document.getElementById('downloadBtn');
+    const downloadIpsBtn = document.getElementById('downloadIpsBtn');
     const refreshFilesBtn = document.getElementById('refreshFilesBtn');
     const domainListEl = document.getElementById('domainList');
     const ipListEl = document.getElementById('ipList');
+    const nowEl = document.getElementById('nowCrawling');
+    const logEl = document.getElementById('activityLog');
+
+    const RENDER_CAP = 5000;     // DOM lines per list
+    const LOG_CAP = 300;         // DOM lines in the request log
 
     let domains = new Set();
     let ips = new Set();
     let currentTaskId = null;
     let es = null;
     let isCrawling = false;
+    let lastLogN = 0;
+    let renderTimer = null;
+    const dirty = { d: false, i: false };
 
-    function setStat(id, value) {
-        document.getElementById(id).textContent = value;
-    }
+    // ─── helpers ───
+    function setStat(id, value) { document.getElementById(id).textContent = value; }
     function fmtElapsed(sec) {
         if (sec < 60) return sec + 's';
         const m = Math.floor(sec / 60);
         return m + 'm ' + (sec % 60) + 's';
-    }
-    function renderList(container, set) {
-        if (!set.size) { container.innerHTML = ''; return; }
-        const items = [...set].sort();
-        container.innerHTML = items
-            .map(d => `<div class="crawler-list-line">${escapeHtml(d)}</div>`)
-            .join('');
     }
     function escapeHtml(s) {
         if (!s) return '';
@@ -245,18 +303,102 @@ document.addEventListener('DOMContentLoaded', function () {
             {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]
         ));
     }
+    function formatBytes(bytes) {
+        if (!bytes) return '0 B';
+        const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const i = Math.floor(Math.log(bytes) / Math.log(1024));
+        return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + u[i];
+    }
+    // sktelecom.com → careers.sktelecom.com → news.sktelecom.com (grouped by base)
+    const domKey = d => d.split('.').reverse().join('.');
+    const cmpDomain = (a, b) => { const x = domKey(a), y = domKey(b); return x < y ? -1 : x > y ? 1 : 0; };
+    const ipKey = s => s.split('.').reduce((n, o) => n * 256 + (+o), 0);
+    const cmpIp = (a, b) => ipKey(a) - ipKey(b);
+
+    function renderList(container, items) {
+        if (!items.length) { container.innerHTML = ''; return; }
+        const shown = items.slice(0, RENDER_CAP)
+            .map(d => `<div class="crawler-list-line">${escapeHtml(d)}</div>`).join('');
+        const more = items.length > RENDER_CAP
+            ? `<div class="crawler-list-line" style="color:#8a9bc0">… +${items.length - RENDER_CAP} more — use Copy / Download</div>`
+            : '';
+        container.innerHTML = shown + more;
+    }
+    function scheduleRender() {
+        if (renderTimer) return;
+        renderTimer = setTimeout(() => {
+            renderTimer = null;
+            if (dirty.d) { renderList(domainListEl, [...domains].sort(cmpDomain)); dirty.d = false; }
+            if (dirty.i) { renderList(ipListEl, [...ips].sort(cmpIp)); dirty.i = false; }
+        }, 400);
+    }
+
+    // ─── live activity ───
+    function stClass(s) {
+        if (s === 'SKIP') return 'st-skip';
+        s = +s;
+        if (!s) return 'st-err';
+        if (s < 300) return 'st-2';
+        if (s < 400) return 'st-3';
+        if (s < 500) return 'st-4';
+        return 'st-5';
+    }
+    function renderNow(cur) {
+        if (!cur || !cur.length) {
+            nowEl.innerHTML = isCrawling
+                ? '<div class="now-line idle">waiting for workers…</div>'
+                : '<div class="now-line idle">idle</div>';
+            return;
+        }
+        nowEl.innerHTML = cur.slice(0, 32).map(c =>
+            `<div class="now-line"><i class="fas fa-circle-notch fa-spin"></i>
+             <span class="now-url" title="${escapeHtml(c.url)}">${escapeHtml(c.url)}</span>
+             <span class="now-meta">d${c.depth} · ${c.secs}s</span></div>`
+        ).join('');
+    }
+    function appendLog(entries) {
+        if (!entries || !entries.length) return;
+        const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+        const frag = document.createDocumentFragment();
+        entries.forEach(e => {
+            if (e.n <= lastLogN) return;
+            lastLogN = e.n;
+            const div = document.createElement('div');
+            div.className = 'log-line';
+            const st = e.status ? e.status : 'ERR';
+            const extra = e.note
+                ? ` <span class="log-note">${escapeHtml(e.note)}</span>`
+                : ` <span class="log-meta">${e.links} new · ${e.ms}ms</span>`;
+            div.innerHTML =
+                `<span class="log-time">[${e.t}]</span> ` +
+                `<span class="log-st ${stClass(e.status)}">${st}</span> ` +
+                `<span class="log-size">${e.size ? formatBytes(e.size) : '-'}</span> ` +
+                `<span class="log-depth">d${e.depth}</span> ` +
+                `<span class="log-url" title="${escapeHtml(e.url)}">${escapeHtml(e.url)}</span>` + extra;
+            frag.appendChild(div);
+        });
+        logEl.appendChild(frag);
+        while (logEl.childNodes.length > LOG_CAP) logEl.removeChild(logEl.firstChild);
+        if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function resetUi() {
+        domains.clear(); ips.clear();
+        domainListEl.innerHTML = ''; ipListEl.innerHTML = '';
+        logEl.innerHTML = ''; lastLogN = 0;
+        dirty.d = dirty.i = false;
+        ['statPages','statDomains','statIps','statUrls','statFailed','statWorkers','statPending']
+            .forEach(id => setStat(id, 0));
+        setStat('statElapsed', '0s');
+        [copyDomainsBtn, copyIpsBtn, downloadBtn, downloadIpsBtn]
+            .forEach(b => b.style.display = 'none');
+        renderNow([]);
+    }
 
     // ─── Submit ───
     form.addEventListener('submit', async function (e) {
         e.preventDefault();
-
-        domains.clear();
-        ips.clear();
-        domainListEl.innerHTML = '';
-        ipListEl.innerHTML = '';
-        copyDomainsBtn.style.display = 'none';
-        copyIpsBtn.style.display = 'none';
-        downloadBtn.style.display = 'none';
+        resetUi();
         isCrawling = true;
 
         const params = new URLSearchParams({
@@ -272,6 +414,7 @@ document.addEventListener('DOMContentLoaded', function () {
             respect_robots:  document.getElementById('respectRobots').checked,
             use_sitemap:     document.getElementById('useSitemap').checked,
             render_js:       document.getElementById('renderJs').checked,
+            include_private: document.getElementById('includePrivate').checked,
         });
 
         try {
@@ -308,6 +451,9 @@ document.addEventListener('DOMContentLoaded', function () {
                 const p = JSON.parse(e.data);
                 (p.domains || []).forEach(d => domains.add(d));
                 (p.ips || []).forEach(ip => ips.add(ip));
+                if (p.domains && p.domains.length) dirty.d = true;
+                if (p.ips && p.ips.length) dirty.i = true;
+                if (dirty.d || dirty.i) scheduleRender();
 
                 setStat('statPages', p.pages || 0);
                 setStat('statDomains', domains.size);
@@ -318,11 +464,13 @@ document.addEventListener('DOMContentLoaded', function () {
                 setStat('statPending', p.pending || 0);
                 setStat('statElapsed', fmtElapsed(p.elapsed || 0));
 
-                statusEl.innerHTML = `Crawling… ${p.progress || 0}%`;
-                if (p.domains && p.domains.length) renderList(domainListEl, domains);
-                if (p.ips && p.ips.length) renderList(ipListEl, ips);
-
-                loadFileList();
+                if (!p.final) {
+                    isCrawling = true;
+                    cancelBtn.style.display = 'inline-block';
+                    statusEl.innerHTML = `Crawling… ${p.progress || 0}%`;
+                }
+                renderNow(p.current);
+                appendLog(p.log);
             } catch (err) {
                 console.error('SSE update error:', err);
             }
@@ -333,30 +481,52 @@ document.addEventListener('DOMContentLoaded', function () {
             finish();
         });
         es.addEventListener('cancelled', function () {
-            statusEl.innerHTML = '⛔ Cancelled by user';
+            statusEl.innerHTML = `⛔ Cancelled — ${domains.size} domains, ${ips.size} IPs kept`;
             finish();
         });
         es.addEventListener('error', function (e) {
-            // Real server-sent error event (not the EventSource.onerror)
-            if (e.data) {
-                statusEl.innerHTML = '❌ ' + escapeHtml(e.data);
+            // Server-sent error has data; plain connection drops don't —
+            // those auto-reconnect and resume with a full snapshot.
+            if (e.data !== undefined && e.data !== '') {
+                statusEl.innerHTML = '❌ ' + escapeHtml(e.data)
+                    + ` — ${domains.size} domains, ${ips.size} IPs saved`;
+                finish();
             }
-            finish();
         });
-        es.onerror = function (e) {
-            if (!es) return;
-            console.warn('SSE connection error');
-        };
     }
 
     function finish() {
-        cancelBtn.style.display = 'none';
-        copyDomainsBtn.style.display = 'inline-block';
-        copyIpsBtn.style.display = 'inline-block';
-        downloadBtn.style.display = 'inline-block';
         isCrawling = false;
+        cancelBtn.style.display = 'none';
+        [copyDomainsBtn, copyIpsBtn, downloadBtn, downloadIpsBtn]
+            .forEach(b => b.style.display = 'inline-block');
+        renderNow([]);
+        clearTimeout(renderTimer); renderTimer = null;
+        renderList(domainListEl, [...domains].sort(cmpDomain));
+        renderList(ipListEl, [...ips].sort(cmpIp));
         loadFileList();
         if (es) { try { es.close(); } catch (e) {} es = null; }
+    }
+
+    // ─── Reattach after reload / re-login ───
+    async function restoreLatest() {
+        try {
+            const r = await fetch('/crawler/latest');
+            const items = await r.json();
+            if (!items.length) return;
+            const it = items[0];
+            currentTaskId = it.task_id;
+            const urlInput = document.getElementById('startUrl');
+            if (!urlInput.value) urlInput.value = it.start_url || '';
+            isCrawling = it.status === 'queued' || it.status === 'crawling';
+            statusEl.innerHTML = isCrawling
+                ? '🔄 Reattached to running crawl…'
+                : `📂 Last crawl (${it.status}) — ${escapeHtml(it.start_url)}`;
+            if (isCrawling) cancelBtn.style.display = 'inline-block';
+            connectStream();
+        } catch (err) {
+            console.warn('restore failed', err);
+        }
     }
 
     // ─── Cancel ───
@@ -372,13 +542,13 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     // ─── Copy ───
-    copyDomainsBtn.addEventListener('click', () => copySet(domains));
-    copyIpsBtn.addEventListener('click', () => copySet(ips));
-    function copySet(set) {
-        if (!set.size) { alert('Nothing to copy'); return; }
-        const text = [...set].sort().join('\n');
+    copyDomainsBtn.addEventListener('click', () => copyItems([...domains].sort(cmpDomain)));
+    copyIpsBtn.addEventListener('click', () => copyItems([...ips].sort(cmpIp)));
+    function copyItems(items) {
+        if (!items.length) { alert('Nothing to copy'); return; }
+        const text = items.join('\n');
         navigator.clipboard.writeText(text)
-            .then(() => alert(`Copied ${set.size} item(s)`))
+            .then(() => alert(`Copied ${items.length} item(s)`))
             .catch(() => {
                 const ta = document.createElement('textarea');
                 ta.value = text;
@@ -386,15 +556,16 @@ document.addEventListener('DOMContentLoaded', function () {
                 ta.select();
                 document.execCommand('copy');
                 document.body.removeChild(ta);
-                alert(`Copied ${set.size} item(s)`);
+                alert(`Copied ${items.length} item(s)`);
             });
     }
 
     // ─── Download ───
     downloadBtn.addEventListener('click', () => {
-        if (currentTaskId) {
-            window.open(`/crawler/download_domains/${currentTaskId}`);
-        }
+        if (currentTaskId) window.open(`/crawler/download_domains/${currentTaskId}`);
+    });
+    downloadIpsBtn.addEventListener('click', () => {
+        if (currentTaskId) window.open(`/crawler/download_ips/${currentTaskId}`);
     });
 
     // ─── Files ───
@@ -405,7 +576,7 @@ document.addEventListener('DOMContentLoaded', function () {
             if (!files.length) {
                 fileListDiv.innerHTML = isCrawling
                     ? '<div class="empty-state"><i class="fas fa-spinner fa-pulse"></i> Crawl running…</div>'
-                    : '<div class="empty-state">No domain files saved yet.</div>';
+                    : '<div class="empty-state">No result files saved yet.</div>';
                 return;
             }
             let html = '';
@@ -437,14 +608,10 @@ document.addEventListener('DOMContentLoaded', function () {
             console.error('file list error:', err);
         }
     }
-    function formatBytes(bytes) {
-        if (bytes === 0) return '0 B';
-        const u = ['B', 'KB', 'MB', 'GB', 'TB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(1024));
-        return (bytes / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + u[i];
-    }
 
     refreshFilesBtn.addEventListener('click', loadFileList);
+    renderNow([]);
     loadFileList();
+    restoreLatest();
 });
 </script>
