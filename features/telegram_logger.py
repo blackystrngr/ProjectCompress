@@ -568,6 +568,26 @@ class _Worker:
 
 
 # ============================================================
+# Noise filter (Telegram channel only; console logs are unchanged)
+# ============================================================
+# logger prefix -> records below this level are not forwarded
+_MUTED_LOGGERS = {
+    'telethon.network':        logging.ERROR,    # disconnect / reconnect chatter
+    'telethon.client.updates': logging.WARNING,  # "Got difference for ..."
+}
+
+
+def _is_noise(record) -> bool:
+    name = record.name
+    for prefix, min_level in _MUTED_LOGGERS.items():
+        if (name == prefix or name.startswith(prefix + '.')) and record.levelno < min_level:
+            return True
+    # Browser tab closed / refreshed during an SSE stream
+    return (name == 'waitress'
+            and record.getMessage().startswith('Client disconnected while serving'))
+
+
+# ============================================================
 # Handler
 # ============================================================
 class _Handler(logging.Handler):
@@ -577,7 +597,7 @@ class _Handler(logging.Handler):
 
     def emit(self, record):
         try:
-            if not is_enabled():
+            if not is_enabled() or _is_noise(record):
                 return
             ts = datetime.fromtimestamp(record.created).strftime('%H:%M:%S')
             bar, icon, flair = _LEVEL_STYLE.get(record.levelname, ('⬜', '•', ''))
